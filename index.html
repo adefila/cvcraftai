@@ -4147,28 +4147,34 @@ async function extractPDFText(file){
 
       // Group items by vertical position (y coordinate) to reconstruct lines
       // Each item has: str, transform [a,b,c,d,x,y], width, height
-      const rowMap=new Map();
+      const raw=[];
       for(const item of content.items){
         if(!item.str)continue;
         const str=item.str
           // Strip non-printable / control characters
           .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g,'')
           // Collapse multiple spaces
-          .replace(/ {2,}/g,' ')
-          .trim();
-        if(!str)continue;
+          .replace(/\s+/g,' ');
+        // keep a lone space: many PDFs (Figma, Canva, Framer) draw spaces as their own items
+        if(!str||(!str.trim()&&!item.width))continue;
 
         const x=item.transform[4];
         const y=item.transform[5];
-        // Bucket by y-position within ±3px tolerance so items on the same visual line group together
-        const yKey=Math.round(y/3)*3;
-
-        if(!rowMap.has(yKey))rowMap.set(yKey,[]);
-        rowMap.get(yKey).push({x,str,width:item.width||0});
+        const fs=Math.abs(item.transform[3])||item.height||10;
+        // a spacer item that is much wider than a normal space is a column gap (skill pills, "Title    Dates")
+        const gapMark=!str.trim()&&item.width>fs*1.5;
+        raw.push({x,y,str:gapMark?' ':str,width:item.width||0,fs});
       }
 
-      // Sort rows top-to-bottom (PDF y-axis is bottom-up, so descending y = top-to-bottom)
-      const sortedRows=[...rowMap.entries()].sort((a,b)=>b[0]-a[0]);
+      // Group items into lines: same line when the baselines are within about half a font size
+      // (a fixed bucket split lines whose pieces sat either side of a rounding boundary)
+      raw.sort((a,b)=>b.y-a.y);
+      const sortedRows=[];
+      for(const it of raw){
+        const row=sortedRows[sortedRows.length-1];
+        if(row&&Math.abs(row[0]-it.y)<=Math.max(2,it.fs*0.45))row[1].push(it);
+        else sortedRows.push([it.y,[it]]);
+      }
 
       for(const [,items] of sortedRows){
         // Sort items left-to-right within the line
@@ -4180,13 +4186,17 @@ async function extractPDFText(file){
           if(i===0){
             line=items[i].str;
           }else{
-            // If there's a large gap (>= ~1 char width), add a space separator
+            // add a space when the items are visibly apart (about a third of the font size)
+            // and neither side already carries one
             const prevEnd=items[i-1].x+(items[i-1].width||6);
             const gap=items[i].x-prevEnd;
-            line+=(gap>4?' ':'')+items[i].str;
+            const wide=gap>items[i].fs*1.5;
+            const need=gap>Math.max(1.5,items[i].fs*0.28)&&!/\s$/.test(line)&&!/^\s/.test(items[i].str);
+            line+=(wide&&!/ $/.test(line)&&items[i].str!==' '?' ':need?' ':'')+items[i].str;
           }
         }
-        if(line.trim())allLines.push(line.trim());
+        line=line.replace(/[  ]* [  ]*/g,' ').replace(/ {2,}/g,' ').trim();
+        if(line)allLines.push(line);
       }
 
       // Blank line between pages to preserve section separation
@@ -4218,7 +4228,7 @@ const CVP_HEADS={
   certs:['certifications','certificates','licenses','licences','licenses and certifications','certifications and training','courses','training','professional certifications','certifications and licenses','courses and certifications','certification','training and certifications'],
   langs:['languages','language','language skills'],
   projects:['projects','personal projects','selected projects','key projects'],
-  other:['references','referees','interests','hobbies','hobbies and interests','awards','honors','honours','awards and honors','publications','volunteering','volunteer experience','achievements','activities','additional information','extracurricular activities','declaration','extra curricular activities','awards and achievements','volunteer work']
+  other:['references','referees','interests','hobbies','hobbies and interests','awards','honors','honours','awards and honors','publications','volunteering','volunteer experience','achievements','activities','additional information','additional info','other','extracurricular activities','declaration','extra curricular activities','awards and achievements','volunteer work']
 };
 const CVP_COUNTRIES=['nigeria','ghana','kenya','south africa','uganda','tanzania','rwanda','egypt','morocco','ethiopia','cameroon','senegal','zambia','zimbabwe','botswana','namibia','united kingdom','uk','u.k.','england','scotland','wales','northern ireland','ireland','united states','united states of america','usa','u.s.a.','us','u.s.','canada','australia','new zealand','india','pakistan','bangladesh','sri lanka','nepal','china','japan','south korea','singapore','malaysia','indonesia','philippines','thailand','vietnam','hong kong','taiwan','united arab emirates','uae','saudi arabia','qatar','kuwait','bahrain','oman','jordan','lebanon','israel','turkey','germany','france','spain','portugal','italy','netherlands','belgium','switzerland','austria','sweden','norway','denmark','finland','poland','czech republic','czechia','romania','hungary','greece','ukraine','russia','brazil','argentina','chile','colombia','peru','mexico','jamaica','trinidad and tobago','barbados','ivory coast',"côte d'ivoire",'remote'];
 const CVP_TITLE=/\b(engineer|developer|manager|designer|analyst|assistant|officer|lead|director|specialist|consultant|intern|internship|coordinator|executive|administrator|associate|technician|accountant|teacher|tutor|nurse|architect|scientist|researcher|writer|editor|producer|strategist|supervisor|representative|agent|advisor|adviser|head|president|vp|chief|cto|ceo|cfo|coo|founder|co-founder|owner|programmer|tester|qa|devops|sre|marketer|recruiter|clerk|cashier|driver|operator|trainee|apprentice|freelancer|volunteer|fellow|attendant|receptionist|secretary|surveyor|pharmacist|lecturer|professor|instructor|counsellor|counselor|planner|buyer|auditor|controller|therapist|barista|chef|cook|generalist|partner|principal|mechanic|electrician|artist|photographer|videographer|animator|copywriter|translator|paralegal|lawyer|attorney|doctor|physician|dentist|banker|trader|underwriter|actuary|economist|statistician|merchandiser|stylist|tailor|technologist)\b/i;
@@ -4241,7 +4251,8 @@ function cvpTitleCase(s){
 function cvpHead(line){
   const t=line.toLowerCase().replace(/&/g,' and ').replace(/[^a-z\s]/g,' ').replace(/\s+/g,' ').trim();
   if(!t||t.split(' ').length>5)return null;
-  for(const k in CVP_HEADS)if(CVP_HEADS[k].includes(t))return k;
+  const ns=t.replace(/ /g,'');
+  for(const k in CVP_HEADS)if(CVP_HEADS[k].includes(t)||CVP_HEADS[k].some(h=>h.replace(/ /g,'')===ns))return k;
   return null;
 }
 function cvpDate(tok,end){
@@ -4356,12 +4367,15 @@ function cvpSplitLoc(x){
   return i<0?(cvpIsCountry(t)?{city:'',country:t}:{city:t,country:''}):{city:t.slice(0,i).trim(),country:t.slice(i+1).trim()};
 }
 function cvpBullets(lines){
-  const out=[];
+  const out=[];let bulleted=false;
   lines.forEach(raw=>{
-    const l=raw.trim();if(!l)return;
-    if(cvpBul(l)){out.push(cvpUnbul(l));return;}
-    if(out.length&&(/^[a-z(]/.test(l)||/^(and|or|with|to|of|in|for|the|a)\b/i.test(l))&&!/[.!?]$/.test(out[out.length-1]))out[out.length-1]+=' '+l;
-    else out.push(l);
+    const l=raw.replace(/ /g,' ').trim();if(!l)return;
+    if(cvpBul(l)){out.push(cvpUnbul(l));bulleted=true;return;}
+    const prev=out[out.length-1];
+    // a wrapped line carries on the bullet above it (a hyphen at the line end joins without a space)
+    if(prev!==undefined&&!/[.!?]$/.test(prev)&&(bulleted||/^[a-z(]/.test(l)||/^(and|or|with|to|of|in|for|the|a)\b/i.test(l))){
+      out[out.length-1]=/[a-z]-$/.test(prev)&&/^[a-z]/.test(l)?prev+l:prev+' '+l;
+    }else{out.push(l);bulleted=false;}
   });
   return out.filter(Boolean);
 }
@@ -4395,6 +4409,19 @@ function cvpExperience(L){
       // the first line of a block that is not a heading belongs to the previous role's notes
       head=before.concat(mk.r.rest?[mk.r.rest]:[]);
       headStart=j+1;bulStart=mk.i+1;
+      // "Title   Dates" is often followed by the company, then "Contract Remote", then the place
+      if(oneLine){
+        const needCo=cvpPieces(mk.r.rest).length<2;let n=0;
+        while(bulStart<nextI&&n<3){
+          const l=L[bulStart];
+          if(cvpBul(l)||cvpFindRange(l)||!cvpHeaderish(l)||l.length>70)break;
+          const flat=l.replace(/ /g,' ');
+          const em=cvpEmploy(flat);
+          const meta=!!(em.type||em.arr||cvpPlace(cvpStripEmploy(flat).replace(/\s+/g,' ').trim(),true));
+          if(!meta&&!(needCo&&n===0&&flat.split(' ').length<=6))break;
+          head.push(flat);bulStart++;n++;
+        }
+      }
     }
     list.push({mk,head,bulStart,headStart,nextI});
   });
@@ -4406,13 +4433,25 @@ function cvpExperience(L){
   }).filter(e=>e.t||e.co);
   return{list:out,approx};
 }
+const CVP_ACR=/^(ai|ux|ui|it|qa|hr|seo|crm|erp|api|aws|ml|ar|vr|sql|css|html|cms|b2b|b2c|saas|ci|cd)$/i;
+function cvpCatCase(s){
+  return s.toLowerCase().split(' ').map((w,i)=>CVP_ACR.test(w)?w.toUpperCase():(i&&/^(&|and|of|in|to|for|on|or)$/.test(w))?w:w.charAt(0).toUpperCase()+w.slice(1)).join(' ');
+}
 function cvpSkills(L){
-  const out=[],seen=new Set();
+  const out=[],seen=new Set();let capCat='';
+  // CVs that mix an ALL-CAPS line ("PRODUCT DESIGN") with normal-case lines use it as a group name
+  const mixed=L.some(l=>/[a-z]/.test(l));
   L.forEach(raw=>{
     let l=cvpUnbul(raw),cat='';
+    const flat=l.replace(/ /g,' ');
+    if(mixed&&/^[A-Z][A-Z0-9 &/+-]{2,40}$/.test(flat)&&/[A-Z]{2}/.test(flat)&&!(flat.indexOf(' ')<0&&flat.length<=4)&&flat.split(' ').length<=5){capCat=cvpCatCase(flat);return;}
     const m=l.match(/^([A-Za-z][A-Za-z &/+#.-]{1,32}):\s*(.+)$/);
     if(m&&!/https?:/i.test(l)){cat=cvpCap(m[1]);l=m[2];}
-    l.split(/\s*(?:,|;|\||•|·|●|▪|\t|\s{3,}|\s+\/\s+)\s*/).forEach(t=>{
+    cat=cat||capCat;
+    let parts=l.split(/\s*(?: |,|;|\||•|·|●|▪|\t|\s{3,}|\s+\/\s+)\s*/).filter(Boolean);
+    // one long run with no separators at all: take it word by word rather than lose it
+    if(parts.length===1&&parts[0].split(' ').length>5)parts=parts[0].split(' ');
+    parts.forEach(t=>{
       t=cvpCap(t.replace(/^[-–—•*]\s*/,''));
       if(!t||t.length>40||t.split(' ').length>5||/[.!?]$/.test(t))return;
       const k=t.toLowerCase();if(seen.has(k))return;seen.add(k);
@@ -4420,6 +4459,30 @@ function cvpSkills(L){
     });
   });
   return out.slice(0,40);
+}
+// "Baton | Product Design & Development 2026", a line or two about it, then a row of tools
+function cvpProjects(L){
+  const blocks=[];
+  L.forEach(raw=>{
+    const l=raw.trim();if(!l)return;
+    const flat=l.replace(/ /g,' ');
+    const head=!cvpBul(flat)&&flat.length<=90&&!/[.!?]$/.test(flat)&&/\b(?:19|20)\d{2}\s*$/.test(flat)&&!cvpFindRange(flat);
+    if(head)blocks.push({head:flat,rows:[]});
+    else if(blocks.length)blocks[blocks.length-1].rows.push(l);
+  });
+  return blocks.map(b=>{
+    const ym=b.head.match(/\b((?:19|20)\d{2})\s*$/);
+    const name=cvpCap(b.head.replace(/\b(?:19|20)\d{2}\s*$/,'').split(/\s+[|–—]\s+|\s*\|\s*/)[0]).slice(0,60);
+    let stack='';
+    const rows=b.rows.slice();
+    // the last short line with no full stop is the row of tools
+    if(rows.length>1&&!/[.!?]$/.test(rows[rows.length-1])&&rows[rows.length-1].replace(/ /g,' ').split(' ').length<=14){
+      const last=rows.pop();
+      stack=(last.includes(' ')?last.split(' '):last.split(' ')).map(x=>x.trim()).filter(Boolean).join(', ');
+    }
+    const desc=cvpBullets(rows).join(' ').slice(0,300);
+    return{nm:name,url:'',desc,stack:stack.slice(0,120),yr:ym?ym[1]:''};
+  }).filter(p=>p.nm).slice(0,8);
 }
 function cvpEducation(L){
   const ents=[];let cur=null;
@@ -4492,6 +4555,8 @@ function cvpLangs(L){
 }
 function cvpSocials(text){
   const out=[],seen=new Set();
+  // an email's domain is not a website
+  text=text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,' ');
   (text.match(/(?:https?:\/\/)?(?:www\.)?(?:linkedin\.com|github\.com|behance\.net|dribbble\.com|twitter\.com|x\.com|youtube\.com)\/[^\s|,;)]+/ig)||[]).forEach(u=>{
     u=u.replace(/[.,;)]+$/,'');
     const type=/linkedin/i.test(u)?'linkedin':/github/i.test(u)?'github':/behance/i.test(u)?'behance':/dribbble/i.test(u)?'dribbble':/youtube/i.test(u)?'youtube':'twitter';
@@ -4505,12 +4570,21 @@ function cvpSocials(text){
 }
 function parseCVText(raw){
   const text=String(raw||'').replace(/\r/g,'').replace(/ /g,' ').replace(/[​‌‍﻿]/g,'');
-  const lines=text.split('\n').map(l=>l.replace(/\s+/g,' ').trim()).filter(Boolean);
-  const res={name:'',title:'',email:'',phone:'',location:'',summary:'',skills:[],experience:[],education:[],certs:[],langs:[],socials:[],approxDates:false};
+  //   is the column-gap mark the PDF reader leaves between pills and "Title    Dates" pairs; keep it
+  const lines=[];
+  text.split('\n').map(l=>l.replace(/[^\S ]+/g,' ').replace(/ ?  ?/g,' ').replace(/^ +| +$/g,'').trim()).filter(Boolean).forEach(l=>{
+    // "E X P E R I E N C E": letter-spaced headings read as one word
+    if(/^(?:[A-ZÀ-Þ]{1,2} ){3,}[A-ZÀ-Þ]{1,2}$/.test(l))l=l.replace(/ /g,'');
+    const prev=lines[lines.length-1];
+    // a bullet mark on a line of its own belongs to the line after it
+    if(prev!==undefined&&/^[•●▪■◦○▫‣⁃∙·▶►➢➤✓✔*-]$/.test(prev)){lines[lines.length-1]=prev+' '+l;return;}
+    lines.push(l);
+  });
+  const res={name:'',title:'',email:'',phone:'',location:'',summary:'',skills:[],experience:[],education:[],certs:[],langs:[],socials:[],projs:[],approxDates:false};
   if(!lines.length)return res;
   // sections
   const secs=[];let first=-1;
-  lines.forEach((l,i)=>{const k=cvpHead(l.replace(/[:：]\s*$/,''));if(k){if(first<0)first=i;secs.push({k,i});}});
+  lines.forEach((l,i)=>{const k=/[.!?,;]$/.test(l)?null:cvpHead(l.replace(/[:：]\s*$/,''));if(k){if(first<0)first=i;secs.push({k,i});}});
   const zoneEnd=first<0?Math.min(lines.length,8):first;
   const zone=lines.slice(0,zoneEnd);
   const body={};
@@ -4521,7 +4595,7 @@ function parseCVText(raw){
   let phone='';for(const l of zone.concat(lines.slice(0,25))){phone=cvpPhone(l.replace(/https?:\S+/g,''));if(phone)break;}
   res.phone=phone;
   res.socials=cvpSocials(lines.slice(0,30).join(' '));
-  const cleaned=zone.map(l=>l.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,' | ').replace(/(?:https?:\/\/)?(?:www\.)?(?:linkedin\.com|github\.com|behance\.net|dribbble\.com|twitter\.com|x\.com)\/\S+/ig,' | ').replace(phone?phone.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'):'$^',' | ')
+  const cleaned=zone.map(l=>l.replace(/ /g,' | ').replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,' | ').replace(/(?:https?:\/\/)?(?:www\.)?(?:linkedin\.com|github\.com|behance\.net|dribbble\.com|twitter\.com|x\.com)\/\S+/ig,' | ').replace(phone?phone.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'):'$^',' | ')
     .replace(/\b(?:email|e-mail|phone|tel|mobile|linkedin|github|portfolio|website|address)\s*[:：]/ig,' | ').replace(/\s+/g,' ').trim());
   let nameAt=-1;
   for(let i=0;i<cleaned.length;i++){
@@ -4538,11 +4612,13 @@ function parseCVText(raw){
     const place=cvpPlace(t,true);
     if(!res.location&&place&&t.length<=45){res.location=place;return;}
     if(!res.title&&t.length<=70&&t.split(' ').length<=9&&!/[.!?]$/.test(t)&&!/\d/.test(t)&&!/^(address|contact)/i.test(t)&&!cvpIsCountry(t)){res.title=t;return;}
-    if(t.length>90)longBits.push(t);
+    // a lone city beside the contact details ("... | +234 ... | Ibadan | LinkedIn")
+    if(res.title&&!res.location&&/^[A-Za-zÀ-ÿ.'’ -]{3,30}$/.test(t)&&t.split(' ').length<=3&&!/^(linkedin|github|portfolio|website|behance|dribbble|twitter|resume|cv|email|phone|tel|mobile|address|contact|web|site|blog)\b/i.test(t)&&!CVP_TITLE.test(t)){res.location=t;return;}
+    if(t.length>60)longBits.push(t);
   });
   if(!res.location){
-    // a "City, Country" tucked into the first lines
-    for(const l of lines.slice(0,12)){const m=l.match(/([A-Z][A-Za-zÀ-ÿ.'’ -]{1,28},\s*[A-Za-z.'’ ]{2,30})(?=\s*(?:[|•·]|$))/);if(m&&cvpPlace(m[1],false)){res.location=cvpPlace(m[1],false);break;}}
+    // a "City, Country" tucked into the first lines (header only, never a job's place further down)
+    for(const l of zone.slice(0,12)){const m=l.match(/([A-Z][A-Za-zÀ-ÿ.'’ -]{1,28},\s*[A-Za-z.'’ ]{2,30})(?=\s*(?:[|•·]|$))/);if(m&&cvpPlace(m[1],false)){res.location=cvpPlace(m[1],false);break;}}
   }
   // summary
   if(body.summary&&body.summary.length)res.summary=cvpCap(body.summary.map(cvpUnbul).join(' ')).slice(0,900);
@@ -4551,6 +4627,14 @@ function parseCVText(raw){
     const para=lines.filter(l=>l.length>110).slice(0,2);
     if(para.length)res.summary=cvpCap(para.join(' ')).slice(0,900);
   }
+  // "Certifications: ..." and "Languages: ..." written as labelled lines under Additional info
+  (body.other||[]).forEach(l=>{
+    const m=l.replace(/ /g,'   ').match(/^(certifications?|certificates?|licen[cs]es)\s*:\s*(.+)$/i);
+    if(m)(body.certs=body.certs||[]).push(...m[2].split(/\s*[•·| ]\s*|\s{2,}/).map(x=>x.trim()).filter(Boolean));
+    const n=l.replace(/ /g,' • ').match(/^languages?\s*:\s*(.+)$/i);
+    if(n)(body.langs=body.langs||[]).push(n[1]);
+  });
+  res.projs=cvpProjects(body.projects||[]);
   const ex=cvpExperience(body.experience||[]);
   res.experience=ex.list;res.approxDates=ex.approx;
   res.skills=cvpSkills(body.skills||[]);
@@ -4581,6 +4665,7 @@ function importCVText(text,btn){
   if(d.certs.length){certs=d.certs.map(c=>({name:c.name,issuer:c.issuer,year:c.year}));renderCertList();}
   if(d.langs.length){langs=d.langs.map(l=>({name:l.name,level:l.level}));renderLangList();}
   if(d.socials.length){socials=d.socials.map(x=>({type:x.type,url:x.url,label:x.label}));renderSocialLinks();}
+  if(d.projs&&d.projs.length){projs=d.projs.map(p=>({nm:p.nm,url:p.url,desc:p.desc,stack:p.stack,yr:p.yr}));renderProjList();}
   rCV();upATS();saveDraft();
   swTab('build');
   btn.textContent='Imported';
